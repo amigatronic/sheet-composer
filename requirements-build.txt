@@ -1,0 +1,4 @@
+-r requirements.txt
+nuitka>=4.4
+zstandard
+pefile

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt -r requirements-build.txt
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Build EXE
+        shell: cmd
+        run: |
+          call scripts\build_exe.bat
+          if errorlevel 1 exit /b 1
+      - name: SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\sheet_composer.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  sheet_composer.exe" | Out-File -Encoding ascii dist\sheet_composer.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheet_composer
+          path: |
+            dist/sheet_composer.exe
+            dist/sheet_composer.exe.sha256
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/sheet_composer.exe
+            dist/sheet_composer.exe.sha256

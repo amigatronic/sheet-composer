@@ -33,7 +33,7 @@
 ## Run from source
 
 ```bat
-git clone https://github.com/<your-user>/sheet-composer.git
+git clone https://github.com/amigatronic/sheet-composer.git
 cd sheet-composer
 python -m venv .venv
 .venv\Scripts\activate
