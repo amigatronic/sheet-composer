@@ -1,5 +1,7 @@
 """Layout engine, export and file-name helpers (no GUI)."""
 
+import os
+
 import pymupdf
 import pytest
 
@@ -117,3 +119,144 @@ def test_invalid_layout_is_rejected(sample_pdf):
 )
 def test_sheet_suffix_regex(name, expected):
     assert bool(sc.SHEET_SUFFIX_RE.search(name[:-4])) is expected
+
+
+# --------------------------------------------------------------------------
+# Engine-level validation (inputs that bypass the UI limits)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -100.0, 5.0, 5000.0])
+def test_custom_sheet_rejects_invalid_sizes(bad):
+    with pytest.raises(ValueError):
+        sc.make_page_spec(sc.CUSTOM_PAPER, True, bad, 200.0)
+    with pytest.raises(ValueError):
+        sc.make_page_spec(sc.CUSTOM_PAPER, True, 200.0, bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -1.0])
+def test_page_spec_rejects_non_positive_or_non_finite(bad):
+    with pytest.raises(ValueError):
+        sc.PageSpec("Custom", bad, 100.0)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0])
+def test_layout_rejects_invalid_margin_and_gap(sample_pdf, bad):
+    sheet = sc.make_page_spec("A4", True)
+    src = sc._open_source_from_file(sample_pdf)
+    with pytest.raises(ValueError):
+        sc.render_page(src, None, 0, bad, 3.0, sheet, True)
+    with pytest.raises(ValueError):
+        sc.render_page(src, None, 0, 4.0, bad, sheet, True)
+
+
+# --------------------------------------------------------------------------
+# Text wrapping: no text may be cut off at the page edge
+# --------------------------------------------------------------------------
+
+
+def _wrap(text, max_width=200.0, font_size=11.0):
+    font = pymupdf.Font("helv")
+    return sc._wrap_line_words(text, font_size, max_width, font, None), font
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A" * 300,
+        "https://example.com/" + "path/" * 60,
+        "short " + "x" * 200 + " tail",
+        "漢字" * 120,  # no spaces at all (CJK-like)
+    ],
+)
+def test_wrapping_never_exceeds_width_and_keeps_every_character(text):
+    lines, font = _wrap(text)
+    for line in lines:
+        assert sc._measure_text(line, 11.0, font, None) <= 200.0 + 1e-6
+    # Only whitespace may be added or removed by wrapping
+    assert "".join(lines).replace(" ", "") == text.replace(" ", "")
+
+
+def test_normal_text_still_wraps_on_spaces():
+    lines, _ = _wrap("alpha beta gamma delta " * 8)
+    assert len(lines) > 1
+    assert " ".join(lines).split() == ("alpha beta gamma delta " * 8).split()
+
+
+def test_long_word_is_fully_visible_on_the_rendered_source(tmp_path):
+    path = tmp_path / "long.txt"
+    path.write_text("B" * 300, encoding="utf-8")
+    page = sc._open_source_from_file(str(path)).doc[0]
+    assert page.get_text().count("B") == 300
+
+
+# --------------------------------------------------------------------------
+# Export safety and robustness
+# --------------------------------------------------------------------------
+
+
+def test_output_cannot_be_a_hard_link_of_a_source(tmp_path, sample_pdf):
+    link = tmp_path / "linked.pdf"
+    try:
+        os.link(sample_pdf, link)
+    except OSError:
+        pytest.skip("hard links are not available here")
+    with pytest.raises(ValueError):
+        sc.merge_sources(sc._open_source_from_file(sample_pdf), None, str(link))
+
+
+def test_output_cannot_overwrite_a_source(sample_pdf):
+    with pytest.raises(ValueError):
+        sc.merge_sources(sc._open_source_from_file(sample_pdf), None, sample_pdf)
+
+
+def test_mixed_page_sizes_and_rotations_export_to_the_sheet_size(tmp_path):
+    doc = pymupdf.open()
+    doc.new_page(width=300, height=200)
+    doc.new_page(width=100, height=400)
+    rotated = doc.new_page(width=200, height=200)
+    rotated.set_rotation(90)
+    src_path = str(tmp_path / "mixed.pdf")
+    doc.save(src_path)
+    doc.close()
+
+    out = str(tmp_path / "out.pdf")
+    sheet = sc.make_page_spec("A4", True)
+    assert sc.merge_sources(sc._open_source_from_file(src_path), None, out, sheet=sheet) == 3
+    with pymupdf.open(out) as result:
+        assert [tuple(round(v) for v in _size_mm(p.rect)) for p in result] == [(297, 210)] * 3
+
+
+def test_repeated_single_page_sources_pair_with_every_page_of_a_pdf(tmp_path, sample_png):
+    doc = pymupdf.open()
+    for _ in range(3):
+        doc.new_page(width=300, height=200)
+    multi = str(tmp_path / "multi.pdf")
+    doc.save(multi)
+    doc.close()
+
+    out = str(tmp_path / "out.pdf")
+    pages = sc.merge_sources(sc._open_source_from_file(multi), sc._open_source_from_file(sample_png), out)
+    assert pages == 3
+
+
+@pytest.mark.parametrize("content", ["", "   \n \n"])
+def test_empty_or_whitespace_text_is_rejected(tmp_path, content):
+    path = tmp_path / "empty.txt"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        sc._open_source_from_file(str(path))
+
+
+def test_failed_export_keeps_existing_output_and_leaves_no_temp_files(tmp_path, sample_pdf, monkeypatch):
+    out = tmp_path / "out.pdf"
+    out.write_bytes(b"previous content")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(sc, "_compose_page", boom)
+    with pytest.raises(RuntimeError):
+        sc.merge_sources(sc._open_source_from_file(sample_pdf), None, str(out))
+    assert out.read_bytes() == b"previous content"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []

@@ -1,7 +1,6 @@
-echo "# sheet-composer" >> README.md
-git init
-git add README.md
-git commit -m "first commit"
-git branch -M main
-git remote add origin https://github.com/amigatronic/sheet-composer.git
-git push -u origin main
+python -m pytest
+git add -A
+git commit -m "Fix long-word clipping, validate sheet sizes, add settings diagnostics (1.0.1)"
+git push
+git tag v1.0.1
+git push origin v1.0.1

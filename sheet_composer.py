@@ -7,14 +7,16 @@ Requires: pip install pymupdf pyside6
 License: GNU AGPL-3.0 (see LICENSE).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
+import logging
 import math
 import os
 import re
 import sys
 import tempfile
 from contextlib import ExitStack
+from logging.handlers import RotatingFileHandler
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -118,6 +120,17 @@ class PageSpec:
     width_mm: float
     height_mm: float
 
+    def __post_init__(self) -> None:
+        if not (
+            math.isfinite(self.width_mm)
+            and math.isfinite(self.height_mm)
+            and self.width_mm > 0
+            and self.height_mm > 0
+        ):
+            raise ValueError(
+                f"Sheet size must be finite and positive (got {self.width_mm} x {self.height_mm} mm)."
+            )
+
     @property
     def width_pt(self) -> float:
         return self.width_mm * MM_TO_PT
@@ -137,7 +150,16 @@ def make_page_spec(
     """Build a PageSpec from a standard name (+orientation) or from custom sizes."""
     if paper == CUSTOM_PAPER:
         # Custom sheets are used exactly as entered (width x height)
-        return PageSpec("Custom", float(custom_w_mm), float(custom_h_mm))
+        width, height = float(custom_w_mm), float(custom_h_mm)
+        in_range = (
+            CUSTOM_MIN_MM <= width <= CUSTOM_MAX_MM and CUSTOM_MIN_MM <= height <= CUSTOM_MAX_MM
+        )  # NaN fails both comparisons
+        if not in_range:
+            raise ValueError(
+                f"Custom sheet sides must be between {CUSTOM_MIN_MM:g} and {CUSTOM_MAX_MM:g} mm "
+                f"(got {width} x {height})."
+            )
+        return PageSpec("Custom", width, height)
     long_mm, short_mm = PAPER_SIZES.get(paper, PAPER_SIZES["A5"])
     name = paper if paper in PAPER_SIZES else "A5"
     return PageSpec(name, long_mm, short_mm) if landscape else PageSpec(name, short_mm, long_mm)
@@ -154,6 +176,58 @@ def sheet_tag(sheet: PageSpec) -> str:
     if sheet.name == "Custom":
         return f"{sheet.width_mm:g}x{sheet.height_mm:g}mm"
     return sheet.name
+
+
+log = logging.getLogger("sheet_composer")
+
+
+def setup_logging() -> Path | None:
+    """Log to %LOCALAPPDATA%\\SheetComposer\\sheet_composer.log; return the file path.
+
+    The EXE has no console, so this file is the only place where warnings and
+    unhandled exceptions can be inspected. Never raises.
+    """
+    try:
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SheetComposer"
+        base.mkdir(parents=True, exist_ok=True)
+        log_path = base / "sheet_composer.log"
+        handler = RotatingFileHandler(log_path, maxBytes=256_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+
+        def _log_unhandled(exc_type, exc, tb) -> None:
+            log.critical("Unhandled exception", exc_info=(exc_type, exc, tb))
+            sys.__excepthook__(exc_type, exc, tb)
+
+        sys.excepthook = _log_unhandled
+        return log_path
+    except OSError:
+        return None
+
+
+def _setting(st: QSettings, key: str, default, value_type: type):
+    """Read one setting; an invalid stored value is logged and replaced by the default."""
+    raw = st.value(key, None)
+    if raw is None:
+        return default
+    try:
+        if value_type is bool:
+            text = str(raw).strip().lower()
+            if text in ("true", "1"):
+                return True
+            if text in ("false", "0"):
+                return False
+            raise ValueError(text)
+        if value_type is float:
+            number = float(raw)
+            if not math.isfinite(number):
+                raise ValueError(raw)
+            return number
+        return value_type(raw)
+    except (TypeError, ValueError):
+        log.warning("Ignoring invalid setting %s=%r (using default %r)", key, raw, default)
+        return default
 
 
 def open_settings() -> QSettings:
@@ -437,6 +511,30 @@ def _format_text_lines(raw_text: str, bullets: bool) -> list[str]:
     return formatted
 
 
+def _split_long_word(
+    word: str,
+    font_size: float,
+    max_width: float,
+    primary_font: pymupdf.Font,
+    fallback_font: pymupdf.Font | None,
+) -> list[str]:
+    """Break a word wider than max_width into chunks that fit (at least one char each)."""
+    chunks: list[str] = []
+    current = ""
+    width = 0.0
+    for ch in word:
+        ch_width = _char_width(ch, font_size, primary_font, fallback_font)
+        if current and width + ch_width > max_width:
+            chunks.append(current)
+            current, width = ch, ch_width
+        else:
+            current += ch
+            width += ch_width
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def _wrap_line_words(
     line: str,
     font_size: float,
@@ -444,23 +542,30 @@ def _wrap_line_words(
     primary_font: pymupdf.Font,
     fallback_font: pymupdf.Font | None,
 ) -> list[str]:
-    """Word-wrap a single line to max_width points."""
+    """Word-wrap a single line to max_width points.
+
+    Words wider than max_width (URLs, long identifiers, CJK text without
+    spaces) are split by characters so no text is ever cut off at the page edge.
+    """
     if not line.strip():
         return [""]
-    words = line.split()
     wrapped: list[str] = []
     current = ""
-    for word in words:
-        candidate = word if not current else f"{current} {word}"
-        if (
-            _measure_text(candidate, font_size, primary_font, fallback_font)
-            <= max_width
-            or not current
-        ):
-            current = candidate
+    for word in line.split():
+        if _measure_text(word, font_size, primary_font, fallback_font) <= max_width:
+            pieces = [word]
         else:
-            wrapped.append(current)
-            current = word
+            pieces = _split_long_word(word, font_size, max_width, primary_font, fallback_font)
+        for piece in pieces:
+            candidate = piece if not current else f"{current} {piece}"
+            if (
+                _measure_text(candidate, font_size, primary_font, fallback_font) <= max_width
+                or not current
+            ):
+                current = candidate
+            else:
+                wrapped.append(current)
+                current = piece
     if current:
         wrapped.append(current)
     return wrapped
@@ -1685,33 +1790,33 @@ class SheetComposerGui(QWidget):
         """Restore the previous session settings (never raises)."""
         try:
             st = open_settings()
-            idx = self.paper_combo.findData(st.value("sheet/paper", "A5", type=str))
+            idx = self.paper_combo.findData(_setting(st, "sheet/paper", "A5", str))
             self.paper_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            self.custom_w_spin.setValue(st.value("sheet/custom_w", 210.0, type=float))
-            self.custom_h_spin.setValue(st.value("sheet/custom_h", 148.0, type=float))
-            self.landscape_chk.setChecked(st.value("sheet/landscape", True, type=bool))
-            self.margin_spin.setValue(st.value("layout/margin", 4.0, type=float))
-            self.gap_spin.setValue(st.value("layout/gap", 3.0, type=float))
-            self.autorotate_chk.setChecked(st.value("layout/auto_rotate", True, type=bool))
-            self.dims_chk.setChecked(st.value("view/show_dims", True, type=bool))
+            self.custom_w_spin.setValue(_setting(st, "sheet/custom_w", 210.0, float))
+            self.custom_h_spin.setValue(_setting(st, "sheet/custom_h", 148.0, float))
+            self.landscape_chk.setChecked(_setting(st, "sheet/landscape", True, bool))
+            self.margin_spin.setValue(_setting(st, "layout/margin", 4.0, float))
+            self.gap_spin.setValue(_setting(st, "layout/gap", 3.0, float))
+            self.autorotate_chk.setChecked(_setting(st, "layout/auto_rotate", True, bool))
+            self.dims_chk.setChecked(_setting(st, "view/show_dims", True, bool))
             for combo, key, default in (
                 (self.rotate_l_combo, "layout/rot_s1", 0),
                 (self.rotate_r_combo, "layout/rot_s2", 0),
                 (self.dpi_combo, "output/dpi", 300),
             ):
-                i = combo.findData(st.value(key, default, type=int))
+                i = combo.findData(_setting(st, key, default, int))
                 if i >= 0:
                     combo.setCurrentIndex(i)
-            self._last_input_dir = st.value("files/last_input_dir", "", type=str)
-            self._last_output_dir = st.value("files/last_output_dir", "", type=str)
+            self._last_input_dir = _setting(st, "files/last_input_dir", "", str)
+            self._last_output_dir = _setting(st, "files/last_output_dir", "", str)
 
             for key, panel in (("text_s1", self.inline_l), ("text_s2", self.inline_r)):
                 style = TextStyle(
-                    font_name=st.value(f"{key}/font_name", "helv", type=str),
-                    font_file=st.value(f"{key}/font_file", "", type=str) or None,
-                    font_size=st.value(f"{key}/font_size", 11.0, type=float),
-                    align=st.value(f"{key}/align", "left", type=str),
-                    bullets=st.value(f"{key}/bullets", False, type=bool),
+                    font_name=_setting(st, f"{key}/font_name", "helv", str),
+                    font_file=_setting(st, f"{key}/font_file", "", str) or None,
+                    font_size=_setting(st, f"{key}/font_size", 11.0, float),
+                    align=_setting(st, f"{key}/align", "left", str),
+                    bullets=_setting(st, f"{key}/bullets", False, bool),
                 )
                 panel.set_values(panel.editor.toPlainText(), style)
 
@@ -1719,7 +1824,8 @@ class SheetComposerGui(QWidget):
             if geometry:
                 self.restoreGeometry(geometry)
         except Exception:
-            pass  # corrupt settings must never prevent the app from starting
+            # Corrupt settings must never prevent the app from starting
+            log.warning("Could not restore settings", exc_info=True)
         self._on_paper_changed()
 
     def _save_settings(self) -> None:
@@ -1749,7 +1855,7 @@ class SheetComposerGui(QWidget):
             st.setValue("window/geometry", self.saveGeometry())
             st.sync()
         except Exception:
-            pass
+            log.warning("Could not save settings", exc_info=True)
 
     def closeEvent(self, event) -> None:
         """Save settings, stop timers and release documents on exit."""
@@ -2289,6 +2395,7 @@ class SheetComposerGui(QWidget):
 
 
 if __name__ == "__main__":
+    setup_logging()
     app = QApplication(sys.argv)
     win = SheetComposerGui()
     win.show()

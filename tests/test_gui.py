@@ -80,14 +80,31 @@ def test_settings_roundtrip(qapp):
 def test_corrupt_settings_do_not_break_startup(qapp):
     win = sc.SheetComposerGui()
     win.close()
-    ini = sc.open_settings().fileName()
-    with open(ini, "w", encoding="utf-8") as fh:
-        fh.write("[sheet]\npaper=zzz\ncustom_w=abc\n")
+    with open(sc.open_settings().fileName(), "w", encoding="utf-8") as fh:
+        fh.write("[sheet]\npaper=zzz\ncustom_w=abc\n\x00garbage")
     again = sc.SheetComposerGui()
     try:
         assert again.paper_combo.currentData() in ("A5", "A4", "A3", sc.CUSTOM_PAPER)
     finally:
         again.close()
+
+
+def test_invalid_setting_is_reported_and_valid_ones_are_still_applied(qapp, caplog):
+    win = sc.SheetComposerGui()
+    win.close()
+    with open(sc.open_settings().fileName(), "w", encoding="utf-8") as fh:
+        fh.write("[sheet]\npaper=A3\ncustom_w=abc\n[layout]\nmargin=9\ngap=nan\n")
+    with caplog.at_level("WARNING", logger="sheet_composer"):
+        restored = sc.SheetComposerGui()
+    try:
+        assert restored.paper_combo.currentData() == "A3"
+        assert restored.margin_spin.value() == 9.0
+        assert restored.custom_w_spin.value() == 210.0  # invalid value -> default
+        assert restored.gap_spin.value() == 3.0  # NaN -> default
+    finally:
+        restored.close()
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "sheet/custom_w" in messages and "layout/gap" in messages
 
 
 def test_preview_reports_source_sizes_in_mm(window, sample_pdf, sample_txt):
